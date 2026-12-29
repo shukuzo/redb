@@ -3,8 +3,8 @@ use crate::transaction_tracker::{TransactionId, TransactionTracker};
 #[cfg(not(redb_no_std))]
 use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
-    AllocationPolicy, BtreeHeader, InternalTableDefinition, PAGE_SIZE, PageHint, PageNumber,
-    PageResolver, ShrinkPolicy, TableTree, TableType, TransactionalMemory,
+    AllocationPolicy, BtreeHeader, InternalTableDefinition, OpenMode, PAGE_SIZE, PageHint,
+    PageNumber, PageResolver, ShrinkPolicy, TableTree, TableType, TransactionalMemory,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -475,7 +475,7 @@ impl ReadOnlyDatabase {
             page_size,
             region_size,
             cache_size,
-            true,
+            OpenMode::ReadOnly,
         )?;
         let mem = Arc::new(mem);
         // If the last transaction used 2-phase commit and updated the allocator state table, then
@@ -491,13 +491,15 @@ impl ReadOnlyDatabase {
             return Err(DatabaseError::RepairAborted);
         }
 
+        Self::with_memory(mem)
+    }
+
+    fn with_memory(mem: Arc<TransactionalMemory>) -> Result<Self, DatabaseError> {
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
-        let db = Self {
+        Ok(Self {
             mem,
             transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
-        };
-
-        Ok(db)
+        })
     }
 }
 
@@ -1026,10 +1028,10 @@ impl Database {
         }
     }
 
-    fn do_repair(
-        mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
-        repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
-    ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
+    fn select_recovery_primary(
+        mem: &Arc<TransactionalMemory>,
+        repair_callback: &dyn Fn(&mut RepairSession),
+    ) -> Result<(), DatabaseError> {
         if !Self::primary_verifies(mem)? {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
@@ -1055,6 +1057,14 @@ impl Database {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn do_repair(
+        mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
+        repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
+    ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
+        Self::select_recovery_primary(mem, repair_callback)?;
         // 0.6 because the repair takes 3 full scans and the second is done now
         let mut handle = RepairSession::new(0.6);
         repair_callback(&mut handle);
@@ -1161,7 +1171,7 @@ impl Database {
             page_size,
             region_size,
             cache_size,
-            false,
+            OpenMode::Writable,
         )?;
         let mut mem = Arc::new(mem);
         // If the last transaction used 2-phase commit and updated the allocator state table, then
@@ -1535,6 +1545,37 @@ impl Builder {
             None,
             self.cache_size,
         )
+    }
+
+    /// Inspect the committed database without writing or rebuilding its allocator.
+    ///
+    /// If opening for writing would need to recover, this selects the same committed roots
+    /// in memory. Set `verify_checksums` to select those roots as an integrity check would,
+    /// even when opening for writing would load the allocator directly. Without checksum
+    /// verification the view follows ordinary writable open: it checks the allocator first and
+    /// scans the trees only if that open would need to rebuild the allocator. Release the
+    /// read-only database before opening it for writing.
+    #[cfg(not(redb_no_std))]
+    pub fn open_read_only_with_recovery(
+        &self,
+        path: impl AsRef<Path>,
+        verify_checksums: bool,
+    ) -> Result<ReadOnlyDatabase, DatabaseError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let backend = ReadOnlyBackend::new(Box::new(FileBackend::new_internal(file, true)?));
+        let mem = TransactionalMemory::new(
+            Box::new(backend),
+            false,
+            self.page_size,
+            None,
+            self.cache_size,
+            OpenMode::RecoveryView,
+        )?;
+        let mem = Arc::new(mem);
+        if verify_checksums || Database::get_allocator_state_table(&mem)?.is_none() {
+            Database::select_recovery_primary(&mem, &|_| {})?;
+        }
+        ReadOnlyDatabase::with_memory(mem)
     }
 
     /// Open an existing or create a new database in the given `file`.

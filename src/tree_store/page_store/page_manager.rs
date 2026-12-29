@@ -518,6 +518,14 @@ pub(crate) struct TransactionalMemory {
     region_header_with_padding_size: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMode {
+    Writable,
+    ReadOnly,
+    #[cfg(not(redb_no_std))]
+    RecoveryView,
+}
+
 impl TransactionalMemory {
     pub(crate) fn new(
         file: Box<dyn StorageBackend>,
@@ -526,7 +534,7 @@ impl TransactionalMemory {
         page_size: usize,
         requested_region_size: Option<u64>,
         cache_size: usize,
-        read_only: bool,
+        mode: OpenMode,
     ) -> Result<Self, DatabaseError> {
         assert!(page_size.is_power_of_two() && page_size >= DB_HEADER_SIZE);
 
@@ -625,11 +633,11 @@ impl TransactionalMemory {
             UnrepairedDatabaseHeader::from_bytes(&header_bytes, page_size.try_into().unwrap())?;
         let file_len = storage.raw_file_len()?;
         let needs_recovery = unrepaired.recovery_required(file_len);
-        if needs_recovery && read_only {
+        if needs_recovery && mode == OpenMode::ReadOnly {
             return Err(DatabaseError::RepairAborted);
         }
         let (header, _) = unrepaired.finalize(file_len)?;
-        if needs_recovery {
+        if needs_recovery && mode == OpenMode::Writable {
             storage
                 .write(0, DB_HEADER_SIZE, true)?
                 .mem_mut()
@@ -1670,6 +1678,7 @@ impl TransactionalMemory {
 
 #[cfg(test)]
 mod test {
+    use super::OpenMode;
     use crate::tree_store::page_store::page_manager::INITIAL_REGIONS;
     use crate::{Database, TableDefinition};
 
@@ -1732,9 +1741,15 @@ mod test {
         use super::TransactionalMemory;
         use crate::tree_store::InMemoryBackend;
 
-        let mem =
-            TransactionalMemory::new(Box::new(InMemoryBackend::new()), true, 4096, None, 0, false)
-                .unwrap();
+        let mem = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            4096,
+            None,
+            0,
+            OpenMode::Writable,
+        )
+        .unwrap();
         mem.reset_allocator_state().unwrap();
 
         std::thread::scope(|s| {
@@ -1774,7 +1789,7 @@ mod test {
             page_size,
             Some(64 * page_size as u64),
             0,
-            false,
+            OpenMode::Writable,
         )
         .unwrap();
         mem.reset_allocator_state().unwrap();
@@ -1822,7 +1837,7 @@ mod test {
             page_size,
             Some(64 * page_size as u64),
             0,
-            false,
+            OpenMode::Writable,
         )
         .unwrap();
         mem.reset_allocator_state().unwrap();
@@ -1865,7 +1880,7 @@ mod test {
             page_size,
             Some(region_size),
             0,
-            false,
+            OpenMode::Writable,
         )
         .unwrap();
         mem.reset_allocator_state().unwrap();

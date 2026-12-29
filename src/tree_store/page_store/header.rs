@@ -817,6 +817,124 @@ mod test {
         ));
     }
 
+    const PREVIOUS: &str = "an earlier committed value";
+    const LATEST: &str = "the latest committed marker";
+
+    fn recovery_rows(quick: bool) -> Vec<u8> {
+        let original = crate::create_tempfile();
+        let db = Database::create(original.path()).unwrap();
+        let old = db.begin_write().unwrap();
+        old.open_table(X).unwrap().insert("key", PREVIOUS).unwrap();
+        old.commit().unwrap();
+        let pinned = db.begin_read().unwrap();
+        let mut new = db.begin_write().unwrap();
+        new.set_two_phase_commit(quick);
+        new.set_quick_repair(quick);
+        new.open_table(X).unwrap().insert("key", LATEST).unwrap();
+        new.commit().unwrap();
+        let image = std::fs::read(original.path()).unwrap();
+        assert_ne!(image[GOD_BYTE_OFFSET] & RECOVERY_REQUIRED, 0);
+        assert_eq!(image[GOD_BYTE_OFFSET] & TWO_PHASE_COMMIT != 0, quick);
+        drop(pinned);
+        image
+    }
+
+    fn damage_latest(image: &mut [u8]) {
+        let at = image
+            .windows(LATEST.len())
+            .position(|bytes| bytes == LATEST.as_bytes())
+            .unwrap();
+        image[at] ^= 1;
+    }
+
+    fn compare_recovery_view(image: &[u8], expected: &str) {
+        let copy = crate::create_tempfile();
+        std::fs::write(copy.path(), image).unwrap();
+        assert!(matches!(
+            crate::ReadOnlyDatabase::open(copy.path()),
+            Err(DatabaseError::RepairAborted)
+        ));
+
+        let value = |db: &dyn ReadableDatabase| {
+            db.begin_read()
+                .unwrap()
+                .open_table(X)
+                .unwrap()
+                .get_owned("key")
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_owned()
+        };
+        for verify in [false, true] {
+            let view = Database::builder()
+                .open_read_only_with_recovery(copy.path(), verify)
+                .unwrap();
+            assert_eq!(value(&view), expected);
+            drop(view);
+            assert!(std::fs::read(copy.path()).unwrap() == image);
+        }
+
+        let repaired = Database::open(copy.path()).unwrap();
+        assert_eq!(value(&repaired), expected);
+    }
+
+    #[test]
+    fn read_only_recovery_selects_the_same_rows_without_changing_the_file() {
+        let image = recovery_rows(false);
+        compare_recovery_view(&image, LATEST);
+        let mut damaged = image;
+        damage_latest(&mut damaged);
+        compare_recovery_view(&damaged, PREVIOUS);
+    }
+
+    #[test]
+    fn read_only_recovery_selects_the_same_commit_after_a_torn_slot() {
+        let mut image = recovery_rows(false);
+        corrupt_primary_slot_checksum((&mut image[..DB_HEADER_SIZE]).try_into().unwrap());
+        compare_recovery_view(&image, PREVIOUS);
+    }
+
+    #[test]
+    fn read_only_recovery_selects_the_unmarked_newer_commit() {
+        let mut image = recovery_rows(false);
+        image[GOD_BYTE_OFFSET] ^= PRIMARY_BIT;
+        compare_recovery_view(&image, LATEST);
+    }
+
+    #[test]
+    fn read_only_recovery_accepts_current_and_stale_two_phase_allocators() {
+        let mut image = recovery_rows(true);
+        compare_recovery_view(&image, LATEST);
+
+        let (mut header, _) = super::UnrepairedDatabaseHeader::from_bytes(
+            &image,
+            get_u32(&image[PAGE_SIZE_OFFSET..]),
+        )
+        .unwrap()
+        .finalize(image.len() as u64)
+        .unwrap();
+        header.transaction_slots[header.primary_slot].transaction_id =
+            header.primary_slot().transaction_id.next();
+        image[..DB_HEADER_SIZE].copy_from_slice(&header.to_bytes(true));
+        compare_recovery_view(&image, LATEST);
+    }
+
+    #[test]
+    fn verified_read_only_recovery_refuses_bad_pages_without_changing_the_file() {
+        let mut image = recovery_rows(true);
+        damage_latest(&mut image);
+        let copy = crate::create_tempfile();
+        std::fs::write(copy.path(), &image).unwrap();
+        let refused = Database::builder().open_read_only_with_recovery(copy.path(), true);
+        assert!(matches!(
+            refused,
+            Err(DatabaseError::Storage(StorageError::Corrupted(message)))
+            if message == "Primary is corrupted despite 2-phase commit"
+        ));
+        assert!(std::fs::read(copy.path()).unwrap() == image);
+    }
+
     // A commit slot with an invalid checksum must survive the recovery header rewrite with its
     // checksum still invalid. Recomputing a valid checksum for it would let a later open promote a
     // partially written transaction as if it were a genuine commit.

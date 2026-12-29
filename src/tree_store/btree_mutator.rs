@@ -1827,7 +1827,7 @@ mod tests {
             page_size,
             None,
             0,
-            false,
+            crate::tree_store::OpenMode::Writable,
         )
         .unwrap();
         mem.reset_allocator_state().unwrap();
