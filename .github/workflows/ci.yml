@@ -5,6 +5,7 @@ on:
   push: # required for actions/cache to work
     branches:
       - master
+      - shukuzo-4.2.0
 
 jobs:
   commit-authors:
