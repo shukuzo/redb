@@ -344,7 +344,11 @@ fn open_reports_a_changed_system_page() {
     assert!(clean_reported > 0);
 
     // Requesting checksum verification on a clean stop detects interior system page changes.
-    let file = tempfile::NamedTempFile::new().unwrap();
+    let file = if cfg!(target_os = "wasi") {
+        tempfile::NamedTempFile::new_in("/tmp").unwrap()
+    } else {
+        tempfile::NamedTempFile::new().unwrap()
+    };
     let mut verified_reported = 0;
     for page in (4096..clean.len()).step_by(4096) {
         for offset in [0, 2, 4, 8, 64] {
