@@ -2820,7 +2820,10 @@ mod test {
         let tmpfile = crate::create_tempfile();
         let db = Database::create(tmpfile.path()).unwrap();
         let refused = |db: &Database| {
-            matches!(db.begin_scratch_write(), Err(TransactionError::DatabaseNotEmpty))
+            matches!(
+                db.begin_scratch_write(),
+                Err(TransactionError::DatabaseNotEmpty)
+            )
         };
         let fill = |txn: &crate::WriteTransaction| {
             for round in 0..3u32 {

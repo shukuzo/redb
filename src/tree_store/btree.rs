@@ -2,7 +2,7 @@ use crate::db::TransactionGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, branch_checksum, leaf_checksum,
+    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, NodeType, branch_checksum, leaf_checksum,
 };
 #[cfg(feature = "experimental-api-5")]
 use crate::tree_store::btree_cursor::BtreeCursor;
@@ -125,11 +125,11 @@ impl UntypedBtree {
         visitor(&path)?;
         let page = self.mem.get_page(path.page_number(), self.hint)?;
 
-        match page.memory()[0] {
-            LEAF => {
+        match NodeType::try_from(page.memory()[0])? {
+            NodeType::Leaf => {
                 // No-op
             }
-            BRANCH => {
+            NodeType::Branch => {
                 let accessor = BranchAccessor::new(&page, self.key_width);
                 for i in 0..accessor.count_children() {
                     let child_page = accessor.child_page(i).unwrap();
@@ -142,7 +142,6 @@ impl UntypedBtree {
                     self.visit_pages_helper(child_path, visitor)?;
                 }
             }
-            _ => unreachable!(),
         }
 
         Ok(())
@@ -1100,8 +1099,8 @@ impl<K: Key, V: Value> Btree<K, V> {
         let mut descended: Option<PageImpl> = None;
         for _ in 0..MAX_BTREE_DEPTH {
             let page = descended.as_ref().unwrap_or(page);
-            let child_page = match page.memory()[0] {
-                LEAF => {
+            let child_page = match NodeType::try_from(page.memory()[0])? {
+                NodeType::Leaf => {
                     let accessor =
                         LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                     return Ok(accessor.find_key::<K>(query).map(|entry_index| {
@@ -1109,11 +1108,10 @@ impl<K: Key, V: Value> Btree<K, V> {
                         AccessGuard::with_page(page.clone(), start..end)
                     }));
                 }
-                BRANCH => {
+                NodeType::Branch => {
                     let accessor = BranchAccessor::new(page, K::fixed_width());
                     accessor.child_for_key::<K>(query).1
                 }
-                _ => unreachable!(),
             };
             descended = Some(self.mem.get_page(child_page, self.hint)?);
         }
@@ -1146,20 +1144,19 @@ impl<K: Key, V: Value> Btree<K, V> {
             ));
         }
         let node_mem = page.memory();
-        match node_mem[0] {
-            LEAF => {
+        match NodeType::try_from(node_mem[0])? {
+            NodeType::Leaf => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 let (key_range, value_range) = accessor.entry_ranges(0).unwrap();
                 let key_guard = AccessGuard::with_page(page.clone(), key_range);
                 let value_guard = AccessGuard::with_page(page, value_range);
                 Ok(Some((key_guard, value_guard)))
             }
-            BRANCH => {
+            NodeType::Branch => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
                 let child_page = accessor.child_page(0).unwrap();
                 self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
         }
     }
 
@@ -1185,8 +1182,8 @@ impl<K: Key, V: Value> Btree<K, V> {
             ));
         }
         let node_mem = page.memory();
-        match node_mem[0] {
-            LEAF => {
+        match NodeType::try_from(node_mem[0])? {
+            NodeType::Leaf => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 let (key_range, value_range) =
                     accessor.entry_ranges(accessor.num_pairs() - 1).unwrap();
@@ -1194,12 +1191,11 @@ impl<K: Key, V: Value> Btree<K, V> {
                 let value_guard = AccessGuard::with_page(page, value_range);
                 Ok(Some((key_guard, value_guard)))
             }
-            BRANCH => {
+            NodeType::Branch => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
                 let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
                 self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
         }
     }
 
@@ -1318,8 +1314,8 @@ fn stats_helper(
 ) -> Result<BtreeStats> {
     let page = mem.get_page(page_number, hint)?;
     let node_mem = page.memory();
-    match node_mem[0] {
-        LEAF => {
+    match NodeType::try_from(node_mem[0])? {
+        NodeType::Leaf => {
             let accessor = LeafAccessor::new(page.memory(), fixed_key_size, fixed_value_size);
             let leaf_bytes = accessor.length_of_pairs(0, accessor.num_pairs());
             let overhead_bytes = accessor.total_length() - leaf_bytes;
@@ -1333,7 +1329,7 @@ fn stats_helper(
                 fragmented_bytes,
             })
         }
-        BRANCH => {
+        NodeType::Branch => {
             let accessor = BranchAccessor::new(&page, fixed_key_size);
             let mut max_child_height = 0;
             let mut leaf_pages = 0;
@@ -1362,7 +1358,6 @@ fn stats_helper(
                 fragmented_bytes,
             })
         }
-        _ => unreachable!(),
     }
 }
 

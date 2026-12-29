@@ -1127,7 +1127,10 @@ mod test {
             cached_file.read(offset, PAGE, PageHint::Clean).unwrap();
             offset += PAGE as u64;
         }
-        assert_eq!(cached_file.next_eviction_stripe.load(Ordering::Relaxed), walks);
+        assert_eq!(
+            cached_file.next_eviction_stripe.load(Ordering::Relaxed),
+            walks
+        );
         assert_eq!(
             &*cached_file.read(0, PAGE, PageHint::Clean).unwrap(),
             [0x33; PAGE].as_slice()

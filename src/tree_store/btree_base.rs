@@ -17,6 +17,26 @@ use core::ops::Range;
 pub(crate) const LEAF: u8 = 1;
 pub(crate) const BRANCH: u8 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeType {
+    Leaf,
+    Branch,
+}
+
+impl TryFrom<u8> for NodeType {
+    type Error = StorageError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            LEAF => Ok(Self::Leaf),
+            BRANCH => Ok(Self::Branch),
+            node_type => Err(StorageError::Corrupted(format!(
+                "Unexpected node type {node_type}"
+            ))),
+        }
+    }
+}
+
 // Descending a btree recurses once per level, so a corrupted file whose branch pages form a cycle,
 // or a crafted chain of them, overflows the stack -- which aborts rather than unwinding. No real
 // tree comes close to this depth: the page format addresses 4PiB, and branches hold enough children
