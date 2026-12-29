@@ -822,7 +822,14 @@ mod test {
 
     fn recovery_rows(quick: bool) -> Vec<u8> {
         let original = crate::create_tempfile();
-        let db = Database::create(original.path()).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(original.path())
+            .unwrap();
+        let backend = FailingBackend::new(FileBackend::new(file).unwrap());
+        let handle = backend.clone();
+        let db = Database::builder().create_with_backend(backend).unwrap();
         let old = db.begin_write().unwrap();
         old.open_table(X).unwrap().insert("key", PREVIOUS).unwrap();
         old.commit().unwrap();
@@ -832,7 +839,9 @@ mod test {
         new.set_quick_repair(quick);
         new.open_table(X).unwrap().insert("key", LATEST).unwrap();
         new.commit().unwrap();
-        let image = std::fs::read(original.path()).unwrap();
+        let len = usize::try_from(handle.inner.len().unwrap()).unwrap();
+        let mut image = vec![0; len];
+        handle.inner.read(0, &mut image).unwrap();
         assert_ne!(image[GOD_BYTE_OFFSET] & RECOVERY_REQUIRED, 0);
         assert_eq!(image[GOD_BYTE_OFFSET] & TWO_PHASE_COMMIT != 0, quick);
         drop(pinned);
