@@ -605,9 +605,7 @@ impl TransactionalMemory {
 
         if magic_number != MAGICNUMBER {
             let region_tracker_required_bytes =
-                RegionTracker::new(INITIAL_REGIONS, MAX_MAX_PAGE_ORDER + 1)
-                    .to_vec()
-                    .len();
+                RegionTracker::new(INITIAL_REGIONS, MAX_MAX_PAGE_ORDER + 1).encoded_len();
 
             // Make sure that there is enough room to allocate the region tracker into a page
             let size: u64 = max(
@@ -937,11 +935,11 @@ impl TransactionalMemory {
         let layout = state.header.layout();
         let num_regions = layout.num_regions();
         let allocators = state.allocators();
-        let region_tracker_len = allocators.region_tracker.to_vec().len();
+        let region_tracker_len = allocators.region_tracker.encoded_len();
         let region_lens: Vec<usize> = allocators
             .region_allocators
             .iter()
-            .map(|x| x.to_vec().len())
+            .map(BuddyAllocator::encoded_len)
             .collect();
         drop(state);
 

@@ -25,20 +25,26 @@ impl RegionTracker {
         }
     }
 
+    pub(super) fn encoded_len(&self) -> usize {
+        size_of::<u32>()
+            + self.order_trackers.len() * size_of::<u32>()
+            + self
+                .order_trackers
+                .iter()
+                .map(BtreeBitmap::encoded_len)
+                .sum::<usize>()
+    }
+
     // Format:
     // num_orders: u32 number of order allocators
     // allocator_lens: u32 length of each allocator
     // data: BtreeBitmap data for each order
     pub(super) fn to_vec(&self) -> Vec<u8> {
-        let mut result = vec![];
+        let mut result = Vec::with_capacity(self.encoded_len());
         let orders: u32 = self.order_trackers.len().try_into().unwrap();
-        let allocator_lens: Vec<u32> = self
-            .order_trackers
-            .iter()
-            .map(|x| x.to_vec().len().try_into().unwrap())
-            .collect();
         result.extend(orders.to_le_bytes());
-        for allocator_len in allocator_lens {
+        for order in &self.order_trackers {
+            let allocator_len: u32 = order.encoded_len().try_into().unwrap();
             result.extend(allocator_len.to_le_bytes());
         }
         for order in &self.order_trackers {
@@ -201,5 +207,18 @@ impl Allocators {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::RegionTracker;
+
+    #[test]
+    fn encoded_len_matches_to_vec() {
+        let mut tracker = RegionTracker::new(1, 21);
+        assert_eq!(tracker.encoded_len(), tracker.to_vec().len());
+        tracker.resize(65);
+        assert_eq!(tracker.encoded_len(), tracker.to_vec().len());
     }
 }

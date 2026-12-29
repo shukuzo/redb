@@ -84,6 +84,13 @@ impl BuddyAllocator {
         result
     }
 
+    pub(crate) fn encoded_len(&self) -> usize {
+        let header_bytes = 1 + 3 + size_of::<u32>();
+        let offsets_bytes = (self.max_order as usize + 1) * size_of::<u32>();
+        let data_bytes: usize = self.free.iter().map(BtreeBitmap::encoded_len).sum();
+        header_bytes + offsets_bytes + data_bytes
+    }
+
     // Data structure format:
     // max_order: u8
     // padding: 3 bytes
@@ -557,6 +564,13 @@ mod test {
         // BuddyAllocator overhead
         let buddy_state_bytes = free_state_bytes + allocated_state_bytes + 21 * 2 * 4 + 8;
 
-        assert!((allocator.to_vec().len() as u64) <= buddy_state_bytes);
+        let serialized = allocator.to_vec();
+        assert_eq!(allocator.encoded_len(), serialized.len());
+        assert!((serialized.len() as u64) <= buddy_state_bytes);
+
+        let mut resized = BuddyAllocator::new(64, 1024);
+        assert_eq!(resized.encoded_len(), resized.to_vec().len());
+        resized.resize(513);
+        assert_eq!(resized.encoded_len(), resized.to_vec().len());
     }
 }

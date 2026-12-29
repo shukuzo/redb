@@ -70,6 +70,16 @@ impl BtreeBitmap {
         result
     }
 
+    pub(crate) fn encoded_len(&self) -> usize {
+        END_OFFSETS
+            + self.heights.len() * size_of::<u32>()
+            + self
+                .heights
+                .iter()
+                .map(U64GroupedBitmap::encoded_len)
+                .sum::<usize>()
+    }
+
     pub(crate) fn to_vec(&self) -> Vec<u8> {
         let mut result = vec![];
         let height: u32 = self.heights.len().try_into().unwrap();
@@ -265,12 +275,16 @@ impl U64GroupedBitmap {
         xxh3_checksum(&bytes)
     }
 
+    pub fn encoded_len(&self) -> usize {
+        size_of::<u32>() + Self::required_words(self.len) * size_of::<u64>()
+    }
+
     // Format:
     // 4 bytes: number of elements
     // n bytes: serialized groups
     pub fn to_vec(&self) -> Vec<u8> {
         let words = Self::required_words(self.len);
-        let mut result = Vec::with_capacity(size_of::<u32>() + words * size_of::<u64>());
+        let mut result = Vec::with_capacity(self.encoded_len());
         result.extend_from_slice(&self.len.to_le_bytes());
         for x in &self.data[..words] {
             result.extend_from_slice(&x.to_le_bytes());
@@ -551,5 +565,19 @@ mod test {
             allocator.alloc().unwrap();
         }
         assert!(allocator.alloc().is_none());
+    }
+
+    #[test]
+    fn encoded_len_matches_to_vec() {
+        use super::U64GroupedBitmap;
+
+        for len in [0, 1, 63, 64, 65, 128, 4096, 4097] {
+            let group = U64GroupedBitmap::new_full(len, len);
+            assert_eq!(group.encoded_len(), group.to_vec().len(), "group len {len}");
+            if len > 0 {
+                let btree = BtreeBitmap::new(len, len);
+                assert_eq!(btree.encoded_len(), btree.to_vec().len(), "btree len {len}");
+            }
+        }
     }
 }
