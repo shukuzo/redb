@@ -36,8 +36,8 @@ struct CrashState {
     freeze_from: Option<u64>,
     // `live` as the sync at the crash point found it.
     unsynced: Vec<u8>,
-    // The offset of every write.
-    writes: Vec<u64>,
+    // The offset and length of every write.
+    writes: Vec<(u64, usize)>,
     // Total bytes read from the backend.
     read_bytes: usize,
 }
@@ -83,7 +83,7 @@ impl CrashBackend {
         image
     }
 
-    fn take_writes(&self) -> Vec<u64> {
+    fn take_writes(&self) -> Vec<(u64, usize)> {
         std::mem::take(&mut self.state.lock().unwrap().writes)
     }
 
@@ -135,7 +135,7 @@ impl StorageBackend for CrashBackend {
             state.live.resize(offset + data.len(), 0);
         }
         state.live[offset..offset + data.len()].copy_from_slice(data);
-        state.writes.push(offset as u64);
+        state.writes.push((offset as u64, data.len()));
         if offset == 0 && !state.frozen() {
             state.last_header = data.to_vec();
         }
@@ -243,13 +243,26 @@ fn evicted_leaves_are_written_once() {
     backend.take_writes();
     rewrite(&db, 2, true);
     let writes = backend.take_writes();
-    let pages = writes.iter().collect::<HashSet<_>>().len();
+    let mut written_pages = Vec::new();
+    for (offset, len) in writes {
+        if offset == 0 {
+            written_pages.push(0);
+        } else {
+            let mut pos = offset;
+            let end = offset + len as u64;
+            while pos < end {
+                written_pages.push(pos);
+                pos += 4096;
+            }
+        }
+    }
+    let pages = written_pages.iter().collect::<HashSet<_>>().len();
     // Branches and the header are written again; there is one branch for many leaves.
     assert!(pages > 1000);
     assert!(
-        writes.len() < pages + pages / 10,
-        "{} writes of {pages} pages",
-        writes.len()
+        written_pages.len() < pages + pages / 10,
+        "{} page writes of {pages} pages",
+        written_pages.len()
     );
 }
 

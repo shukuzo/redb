@@ -415,16 +415,64 @@ impl PagedCachedFile {
         }
     }
 
+    // Requires exclusive writer access: no caller may buffer new pages while this runs, because
+    // the final drain clears every stripe after writing the snapshot collected at entry.
     fn flush_write_buffer(&self) -> Result {
+        const MAX_COALESCE_BYTES: usize = 1024 * 1024;
+
+        // Collect all buffered pages across stripes without removing them yet, so concurrent
+        // readers still observe them in `write_buffer` until their bytes are written and moved
+        // into `read_cache`.
+        let mut pending: Vec<(u64, Arc<[u8]>)> = Vec::new();
+        for stripe in &self.write_buffer {
+            let write_buffer = stripe.lock().unwrap();
+            for (offset, buffer) in write_buffer.cache.iter() {
+                pending.push((*offset, Arc::clone(buffer.as_ref().unwrap())));
+            }
+        }
+
+        pending.sort_unstable_by_key(|(offset, _)| *offset);
+
+        // Write pages in ascending offset order, coalescing contiguous runs up to 1 MiB.
+        let mut coalesce: Vec<u8> = Vec::new();
+        let mut index = 0;
+        while index < pending.len() {
+            let (run_start, ref first) = pending[index];
+            let mut run_len = first.len();
+            let mut end = index + 1;
+            while end < pending.len() {
+                let (next_offset, ref next_buf) = pending[end];
+                let expected = run_start.checked_add(run_len as u64);
+                let Some(next_run_len) = run_len.checked_add(next_buf.len()) else {
+                    break;
+                };
+                if expected == Some(next_offset) && next_run_len <= MAX_COALESCE_BYTES {
+                    run_len = next_run_len;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if end == index + 1 {
+                self.file.write(run_start, first)?;
+            } else {
+                coalesce.clear();
+                coalesce.reserve(run_len);
+                for (_, buffer) in &pending[index..end] {
+                    coalesce.extend_from_slice(buffer);
+                }
+                self.file.write(run_start, &coalesce)?;
+            }
+            index = end;
+        }
+        drop(pending);
+
+        // Transfer flushed pages into the read cache so they are available for subsequent reads
+        // without a file I/O. Locking every stripe also synchronizes with any concurrent
+        // `flush_buffered_pages()` call before `sync_data()`.
         for stripe in &self.write_buffer {
             let mut write_buffer = stripe.lock().unwrap();
-
-            for (offset, buffer) in write_buffer.cache.iter() {
-                self.file.write(*offset, buffer.as_ref().unwrap())?;
-            }
-            // Transfer flushed pages into the read cache so they are available
-            // for subsequent reads without a file I/O.  The write buffer is being
-            // drained, so the total check only considers the read cache size.
             for (offset, buffer) in write_buffer.cache.iter_mut() {
                 let buffer = buffer.take().unwrap();
                 let len = buffer.len();
@@ -1134,6 +1182,116 @@ mod test {
         assert_eq!(
             &*cached_file.read(0, PAGE, PageHint::Clean).unwrap(),
             [0x33; PAGE].as_slice()
+        );
+    }
+
+    #[test]
+    fn flush_sorts_and_coalesces_contiguous_pages() {
+        use std::sync::Mutex;
+        const PAGE: usize = 128;
+
+        #[derive(Debug)]
+        struct RecordingBackend {
+            writes: Arc<Mutex<Vec<(u64, usize)>>>,
+            inner: InMemoryBackend,
+        }
+
+        impl StorageBackend for RecordingBackend {
+            fn len(&self) -> Result<u64, std::io::Error> {
+                self.inner.len()
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+                self.inner.read(offset, out)
+            }
+            fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+                self.inner.set_len(len)
+            }
+            fn sync_data(&self) -> Result<(), std::io::Error> {
+                self.inner.sync_data()
+            }
+            fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+                self.writes.lock().unwrap().push((offset, data.len()));
+                self.inner.write(offset, data)
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let inner = InMemoryBackend::new();
+        inner.set_len(16 * PAGE as u64).unwrap();
+        let cached_file = PagedCachedFile::new(
+            Box::new(RecordingBackend {
+                writes: Arc::clone(&writes),
+                inner,
+            }),
+            PAGE as u64,
+            16 * PAGE,
+        )
+        .unwrap();
+
+        // Buffer two disjoint contiguous runs in reverse offset order.
+        for (slot, byte) in [(7u64, 0x77), (5, 0x55), (6, 0x66), (2, 0x22), (1, 0x11)] {
+            let mut page = cached_file.write(slot * PAGE as u64, PAGE, true).unwrap();
+            page.mem_mut().fill(byte);
+            drop(page);
+        }
+        cached_file.flush().unwrap();
+
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(PAGE as u64, 2 * PAGE), (5 * PAGE as u64, 3 * PAGE)]
+        );
+        for (slot, byte) in [(1u64, 0x11), (2, 0x22), (5, 0x55), (6, 0x66), (7, 0x77)] {
+            assert_eq!(
+                cached_file.read_direct(slot * PAGE as u64, PAGE).unwrap(),
+                vec![byte; PAGE]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_coalesced_flush_preserves_write_buffer_accounting() {
+        const PAGE: usize = 128;
+
+        #[derive(Debug)]
+        struct FailOnWrite(InMemoryBackend);
+
+        impl StorageBackend for FailOnWrite {
+            fn len(&self) -> Result<u64, std::io::Error> {
+                self.0.len()
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+                self.0.read(offset, out)
+            }
+            fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+                self.0.set_len(len)
+            }
+            fn sync_data(&self) -> Result<(), std::io::Error> {
+                self.0.sync_data()
+            }
+            fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), std::io::Error> {
+                Err(std::io::Error::other("injected write error"))
+            }
+        }
+
+        let inner = InMemoryBackend::new();
+        inner.set_len(8 * PAGE as u64).unwrap();
+        let cached_file =
+            PagedCachedFile::new(Box::new(FailOnWrite(inner)), PAGE as u64, 16 * PAGE).unwrap();
+        for slot in [2u8, 1] {
+            let mut page = cached_file
+                .write(u64::from(slot) * PAGE as u64, PAGE, true)
+                .unwrap();
+            page.mem_mut().fill(slot);
+            drop(page);
+        }
+        assert!(cached_file.flush().is_err());
+        assert_eq!(
+            cached_file.write_buffer_bytes.load(Ordering::Acquire),
+            2 * PAGE
+        );
+        assert_eq!(
+            &*cached_file.read(PAGE as u64, PAGE, PageHint::None).unwrap(),
+            [1u8; PAGE].as_slice()
         );
     }
 
