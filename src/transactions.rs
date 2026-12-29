@@ -522,6 +522,12 @@ struct SystemNamespace {
     transaction_guard: Arc<TransactionGuard>,
 }
 
+enum SystemTableState {
+    Absent,
+    Empty,
+    Populated(BtreeHeader),
+}
+
 impl SystemNamespace {
     fn new(
         root_page: Option<BtreeHeader>,
@@ -575,20 +581,37 @@ impl SystemNamespace {
         ))
     }
 
-    fn get_system_table_root<K: Key + 'static, V: Value + 'static>(
+    fn system_table_state<K: Key + 'static, V: Value + 'static>(
         &self,
         definition: SystemTableDefinition<K, V>,
-    ) -> Result<Option<BtreeHeader>> {
+    ) -> Result<SystemTableState> {
         let table = self
             .table_tree
             .get_table::<K, V>(definition.name(), TableType::Normal)
             .map_err(|e| {
                 e.into_storage_error_or_corrupted("Internal error. System table is corrupted")
             })?;
-        Ok(table.and_then(|definition| match definition {
-            InternalTableDefinition::Normal { table_root, .. } => table_root,
-            InternalTableDefinition::Multimap { .. } => unreachable!(),
-        }))
+        Ok(match table {
+            None => SystemTableState::Absent,
+            Some(InternalTableDefinition::Normal {
+                table_root: None, ..
+            }) => SystemTableState::Empty,
+            Some(InternalTableDefinition::Normal {
+                table_root: Some(root),
+                ..
+            }) => SystemTableState::Populated(root),
+            Some(InternalTableDefinition::Multimap { .. }) => unreachable!(),
+        })
+    }
+
+    fn get_system_table_root<K: Key + 'static, V: Value + 'static>(
+        &self,
+        definition: SystemTableDefinition<K, V>,
+    ) -> Result<Option<BtreeHeader>> {
+        match self.system_table_state(definition)? {
+            SystemTableState::Absent | SystemTableState::Empty => Ok(None),
+            SystemTableState::Populated(root) => Ok(Some(root)),
+        }
     }
 
     fn close_table<K: Key + 'static, V: Value + 'static>(
@@ -1841,10 +1864,13 @@ impl WriteTransaction {
         }
 
         let mut system_tables = self.system_tables.lock().unwrap();
+        // Keep the empty table definition in the system tree so creating it lazily on a later
+        // savepoint cannot shift the system tree's page count after baseline setup.
         if records.is_empty()
-            && system_tables
-                .get_system_table_root(DATA_ALLOCATED_TABLE)?
-                .is_none()
+            && matches!(
+                system_tables.system_table_state(DATA_ALLOCATED_TABLE)?,
+                SystemTableState::Empty
+            )
         {
             return Ok(oldest);
         }
@@ -2946,6 +2972,99 @@ mod test {
         delete.commit().unwrap();
         assert!(!has_data_allocated(&db));
         assert!(db.check_integrity().unwrap());
+    }
+
+    #[test]
+    fn small_page_baseline_allocated_pages_stable() {
+        use crate::{Durability, ReadableDatabase, ReadableTable, TableDefinition};
+
+        const COUNTER_TABLE: TableDefinition<(), u64> = TableDefinition::new("transaction_counter");
+        const TABLE_DEF: TableDefinition<u64, &[u8]> = TableDefinition::new("fuzz_table");
+
+        for page_size in [512, 1024, 4096] {
+            let tmpfile = crate::create_tempfile();
+            let mut db = Database::builder()
+                .set_page_size(page_size)
+                .set_region_size(1_048_576)
+                .create(tmpfile.path())
+                .unwrap();
+
+            let txn = db.begin_write().unwrap();
+            let id = txn.persistent_savepoint().unwrap();
+            txn.delete_persistent_savepoint(id).unwrap();
+            txn.commit().unwrap();
+            db.begin_write().unwrap().commit().unwrap();
+            let txn = db.begin_write().unwrap();
+            let baseline = txn.stats().unwrap().allocated_pages();
+            txn.abort().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            txn.open_table(COUNTER_TABLE)
+                .unwrap()
+                .insert((), 0)
+                .unwrap();
+            txn.commit().unwrap();
+
+            let mut txn = db.begin_write().unwrap();
+            txn.set_durability(Durability::None).unwrap();
+            txn.open_table(COUNTER_TABLE)
+                .unwrap()
+                .insert((), 1)
+                .unwrap();
+            let table = txn.open_table(TABLE_DEF).unwrap();
+            let _ = table.range(776_961..).unwrap().rev().count();
+            let _ = table.get(215).unwrap();
+            drop(table);
+            txn.abort().unwrap();
+
+            let mut txn = db.begin_write().unwrap();
+            txn.set_quick_repair(true);
+            let sp_id = txn.persistent_savepoint().unwrap();
+            txn.open_table(TABLE_DEF)
+                .unwrap()
+                .insert(1, b"v".as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            assert!(txn.delete_persistent_savepoint(sp_id).unwrap());
+            txn.commit().unwrap();
+
+            db.compact().unwrap();
+            drop(db);
+
+            let mut db = Database::builder()
+                .set_page_size(page_size)
+                .set_region_size(1_048_576)
+                .create(tmpfile.path())
+                .unwrap();
+
+            let read_txn = db.begin_read().unwrap();
+            let txn = db.begin_write().unwrap();
+            for table in read_txn.list_tables().unwrap() {
+                assert!(txn.delete_table(table).unwrap());
+            }
+            drop(read_txn);
+            txn.commit().unwrap();
+
+            let mut allocated = db.begin_write().unwrap().stats().unwrap().allocated_pages();
+            let mut stable = 0;
+            loop {
+                db.begin_write().unwrap().commit().unwrap();
+                let next = db.begin_write().unwrap().stats().unwrap().allocated_pages();
+                if next == allocated {
+                    stable += 1;
+                    if stable == 2 {
+                        break;
+                    }
+                } else {
+                    allocated = next;
+                    stable = 0;
+                }
+            }
+            assert_eq!(allocated, baseline, "page_size={page_size}");
+            assert!(db.check_integrity().unwrap());
+        }
     }
 
     #[test]
