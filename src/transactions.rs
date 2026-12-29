@@ -1818,22 +1818,6 @@ impl WriteTransaction {
             }
         }
 
-        let unpersisted = self.mem.take_unpersisted_allocations();
-        let mut system_tables = self.system_tables.lock().unwrap();
-        let mut allocated_table = system_tables.open_system_table(self, DATA_ALLOCATED_TABLE)?;
-        for (txn_id, pages) in unpersisted {
-            Self::write_allocated_pages_entry(
-                &mut allocated_table,
-                txn_id,
-                pages.into_iter().collect(),
-            )?;
-        }
-        Self::write_allocated_pages_entry(
-            &mut allocated_table,
-            self.transaction_id,
-            data_allocated_pages,
-        )?;
-
         // Purge any transactions that are no longer referenced. The horizon must reflect the
         // savepoints that will exist after this commit: savepoints deleted in this transaction
         // are still in the tracker (they are removed post-commit), but the pages they pinned
@@ -1844,6 +1828,32 @@ impl WriteTransaction {
             .transaction_tracker
             .oldest_savepoint_excluding(&deleted_savepoints)
             .map_or(u64::MAX, |(_, x)| x.raw_id());
+
+        let mut records: Vec<(TransactionId, Vec<PageNumber>)> = self
+            .mem
+            .take_unpersisted_allocations()
+            .into_iter()
+            .filter(|(txn_id, pages)| txn_id.raw_id() >= oldest && !pages.is_empty())
+            .map(|(txn_id, pages)| (txn_id, pages.into_iter().collect()))
+            .collect();
+        if self.transaction_id.raw_id() >= oldest && !data_allocated_pages.is_empty() {
+            records.push((self.transaction_id, data_allocated_pages));
+        }
+
+        let mut system_tables = self.system_tables.lock().unwrap();
+        if records.is_empty()
+            && system_tables
+                .get_system_table_root(DATA_ALLOCATED_TABLE)?
+                .is_none()
+        {
+            return Ok(oldest);
+        }
+
+        let mut allocated_table = system_tables.open_system_table(self, DATA_ALLOCATED_TABLE)?;
+        for (txn_id, pages) in records {
+            Self::write_allocated_pages_entry(&mut allocated_table, txn_id, pages)?;
+        }
+
         let key = TransactionIdWithPagination {
             transaction_id: oldest,
             pagination_id: 0,
@@ -2875,6 +2885,67 @@ mod test {
         txn.delete_table(X).unwrap();
         txn.commit().unwrap();
         assert!(refused(&db));
+    }
+
+    #[test]
+    fn data_allocated_table_tracks_only_live_savepoints() {
+        use crate::Durability;
+        use crate::transactions::DATA_ALLOCATED_TABLE;
+
+        let tmpfile = crate::create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+
+        let has_data_allocated = |db: &Database| {
+            let txn = db.begin_write().unwrap();
+            let root = txn
+                .system_tables
+                .lock()
+                .unwrap()
+                .get_system_table_root(DATA_ALLOCATED_TABLE)
+                .unwrap();
+            txn.abort().unwrap();
+            root.is_some()
+        };
+
+        // Commits with no savepoint leave DATA_ALLOCATED_TABLE absent/empty.
+        let txn = db.begin_write().unwrap();
+        txn.open_table(X).unwrap().insert("k0", "v0").unwrap();
+        txn.commit().unwrap();
+        assert!(!has_data_allocated(&db));
+
+        // Creating a persistent savepoint causes subsequent commits (including non-durable
+        // commits flushed on the next durable commit) to record allocated pages.
+        let txn = db.begin_write().unwrap();
+        let sp_id = txn.persistent_savepoint().unwrap();
+        txn.commit().unwrap();
+
+        let mut non_durable = db.begin_write().unwrap();
+        non_durable.set_durability(Durability::None).unwrap();
+        non_durable
+            .open_table(X)
+            .unwrap()
+            .insert("k1", "v1")
+            .unwrap();
+        non_durable.commit().unwrap();
+
+        let durable = db.begin_write().unwrap();
+        durable.open_table(X).unwrap().insert("k2", "v2").unwrap();
+        durable.commit().unwrap();
+        assert!(has_data_allocated(&db));
+
+        // Restoring the savepoint frees pages from both the non-durable and durable commits.
+        let mut restore = db.begin_write().unwrap();
+        let sp = restore.get_persistent_savepoint(sp_id).unwrap();
+        restore.restore_savepoint(&sp).unwrap();
+        restore.commit().unwrap();
+        assert!(db.check_integrity().unwrap());
+
+        // Deleting the savepoint purges DATA_ALLOCATED_TABLE on commit.
+        let delete = db.begin_write().unwrap();
+        assert!(delete.delete_persistent_savepoint(sp_id).unwrap());
+        delete.commit().unwrap();
+        assert!(!has_data_allocated(&db));
+        assert!(db.check_integrity().unwrap());
     }
 
     #[test]
